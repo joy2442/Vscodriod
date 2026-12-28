@@ -1,0 +1,232 @@
+name: Build VSCodroid ARM32 APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "VSCodroid-1.14.2-ARM32-source.zip"
+      - ".github/workflows/build-arm32.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vscodroid-arm32-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_ZIP: "VSCodroid-1.14.2-ARM32-source.zip"
+  ANDROID_PLATFORM: "android-37"
+  BUILD_TOOLS_VERSION: "36.0.0"
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  build-arm32:
+    name: Build armeabi-v7a debug APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout workflow and source ZIP
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Extract source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$SOURCE_ZIP" || {
+            echo "::error::Place $SOURCE_ZIP in the repository root."
+            exit 1
+          }
+
+          mkdir -p "$RUNNER_TEMP/vscodroid-source"
+          unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/vscodroid-source"
+
+          SOURCE_ROOT=""
+          while IFS= read -r gradlew; do
+            candidate="$(dirname "$(dirname "$gradlew")")"
+            if [ -f "$candidate/VSCODE_VERSION" ] && [ -d "$candidate/scripts" ]; then
+              SOURCE_ROOT="$candidate"
+              break
+            fi
+          done < <(find "$RUNNER_TEMP/vscodroid-source" -type f -path '*/android/gradlew')
+
+          if [ -z "$SOURCE_ROOT" ]; then
+            echo "::error::Could not find a project containing VSCODE_VERSION, scripts/, and android/gradlew."
+            exit 1
+          fi
+
+          echo "SOURCE_ROOT=$SOURCE_ROOT" >> "$GITHUB_ENV"
+          echo "Found source at: $SOURCE_ROOT"
+          cat "$SOURCE_ROOT/VSCODE_VERSION"
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake ninja-build pkg-config \
+            python3 python3-pip zip unzip zstd curl wget git jq \
+            binutils file
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager \
+            "platform-tools" \
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify ARM32 project configuration
+        working-directory: ${{ env.SOURCE_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f android/gradlew
+          test -f android/app/build.gradle.kts -o -f android/app/build.gradle
+
+          if ! grep -R --include='*.gradle' --include='*.gradle.kts' \
+               -q 'armeabi-v7a' android; then
+            echo "::error::No armeabi-v7a ABI configuration found in the Android Gradle files."
+            exit 1
+          fi
+
+          if ! grep -R --include='*.gradle' --include='*.gradle.kts' \
+               -q 'abiFilters' android; then
+            echo "::error::Could not find an explicit ABI filter. Configure the app for ARM32 only."
+            exit 1
+          fi
+
+          echo "ARM32 ABI configuration found."
+
+      - name: Prepare project assets
+        working-directory: ${{ env.SOURCE_ROOT }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          set -euo pipefail
+
+          # Run only preparation scripts that exist in this source archive.
+          # Missing required runtime preparation scripts stop the build.
+          required_scripts=(
+            scripts/fetch-vscode-oss.sh
+            scripts/package-assets.sh
+            scripts/download-termux-tools.sh
+            scripts/download-node.sh
+          )
+
+          for script in "${required_scripts[@]}"; do
+            if [ ! -f "$script" ]; then
+              echo "::error::Required preparation script is missing: $script"
+              exit 1
+            fi
+          done
+
+          bash scripts/fetch-vscode-oss.sh
+          bash scripts/package-assets.sh
+          bash scripts/download-termux-tools.sh
+          bash scripts/download-node.sh
+
+          # Run optional project preparation scripts when present.
+          for script in \
+            scripts/build-nls-bundles.py \
+            scripts/download-npm.sh \
+            scripts/download-python.sh \
+            scripts/download-extensions.sh \
+            scripts/download-musl-loader.sh \
+            scripts/build-native-addons.sh \
+            scripts/build-glibc-shim.sh \
+            scripts/build-termux-exec.sh \
+            scripts/build-selfexe-shim.sh \
+            scripts/build-exec-trampoline.sh \
+            scripts/build-claude-shim.sh \
+            scripts/build-move-noreplace.sh; do
+            if [ -f "$script" ]; then
+              case "$script" in
+                *.py) python3 "$script" ;;
+                *) bash "$script" ;;
+              esac
+            fi
+          done
+
+      - name: Check for ARM32 JNI libraries
+        working-directory: ${{ env.SOURCE_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          JNI_DIR="android/app/src/main/jniLibs/armeabi-v7a"
+
+          if [ ! -d "$JNI_DIR" ]; then
+            echo "::error::Missing $JNI_DIR. ARM64 libraries cannot be used in an ARM32 APK."
+            exit 1
+          fi
+
+          found=0
+          while IFS= read -r -d '' lib; do
+            found=1
+            if ! readelf -h "$lib" | grep -q 'Class:.*ELF32'; then
+              echo "::error::Not an ELF32 library: $lib"
+              exit 1
+            fi
+            if ! readelf -h "$lib" | grep -q 'Machine:.*ARM'; then
+              echo "::error::Not an ARM library: $lib"
+              exit 1
+            fi
+          done < <(find "$JNI_DIR" -type f -name '*.so' -print0)
+
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No .so libraries found in $JNI_DIR."
+            exit 1
+          fi
+
+      - name: Build ARM32 debug APK
+        working-directory: ${{ env.SOURCE_ROOT }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace \
+            -Pandroid.injected.build.abi=armeabi-v7a \
+            :app:assembleDebug
+
+      - name: Verify APK output
+        working-directory: ${{ env.SOURCE_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find android/app/build/outputs/apk/debug -type f -name '*.apk' | head -n 1)"
+          test -n "$APK"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt" dump badging "$APK" | head -n 1
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload ARM32 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscodroid-armeabi-v7a-debug-apk
+          path: ${{ env.SOURCE_ROOT }}/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
